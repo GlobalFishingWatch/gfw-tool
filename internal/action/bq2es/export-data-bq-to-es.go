@@ -9,27 +9,32 @@ import (
 	"log"
 	"net/http"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/bigquery"
 	"github.com/GlobalFishingWatch/gfw-tool/internal/common"
 	"github.com/GlobalFishingWatch/gfw-tool/types"
 	"github.com/GlobalFishingWatch/gfw-tool/utils"
+	"github.com/elastic/go-elasticsearch/v8"
 )
 
 var onErrorAction string
 var temporalIndexName string
-var currentBatch = 0
-var totalItemsImported = 0
+
+// Shared by all the bulk workers, always accessed through sync/atomic.
+var currentBatch int64
+var totalItemsImported int64
+var totalItemsIndexed int64
 
 func ExportBigQueryToElasticSearch(params types.BQ2ESImportConfig) {
 
 	validateFlags(params)
 
 	ctx := context.Background()
+	opts := newLoadOptions(params)
 
 	onErrorAction = params.OnError
 
@@ -40,33 +45,86 @@ func ExportBigQueryToElasticSearch(params types.BQ2ESImportConfig) {
 		common.ElasticSearchReindex(params.ElasticSearchUrl, params.IndexName, temporalIndexName)
 	}
 
-	ch := make(chan map[string]bigquery.Value, 500)
+	ch := make(chan map[string]bigquery.Value, 2000)
 
 	log.Println("→ Getting results from big query")
-	getResultsFromBigQuery(ctx, params.ProjectId, params.Query, params.Labels, ch)
+	getResultsFromBigQuery(ctx, params.ProjectId, params.Query, params.Labels, opts, ch)
 
 	log.Println("→ Importing results to elasticsearch (Bulk)")
 	if strings.TrimRight(params.ImportMode, "\n") == "recreate" {
 		common.ElasticSearchRecreateIndex(params.ElasticSearchUrl, params.IndexName)
 	}
+
+	esClient := common.ElasticSearchCreateLoadClient(params.ElasticSearchUrl, opts.bulkThreads)
+	restoreSettings := relaxIndexSettings(esClient, params.IndexName, opts)
+
 	var wg sync.WaitGroup
-	const threads = 15
-	const Batch = 2500
 
 	log.Println("→ ES →→ Importing data to ElasticSearch")
-	log.Printf("→ ES →→ Opening [%s] threads", threads)
-	log.Printf("→ ES →→ Bulk size [%s] documents", Batch)
+	log.Printf("→ ES →→ Opening [%d] threads", opts.bulkThreads)
+	log.Printf(
+		"→ ES →→ Bulk size [%d] documents or [%s], whichever comes first",
+		opts.bulkMaxDocs, humanize.Bytes(uint64(opts.bulkMaxBytes)),
+	)
 	log.Println(strings.Repeat("▁", 65))
 	start := time.Now().UTC()
-	createPreReport(Batch, start)
-	for i := 0; i < threads; i++ {
+	createPreReport(opts.bulkMaxDocs, start)
+	for i := 0; i < opts.bulkThreads; i++ {
 		wg.Add(1)
 		go func(wg *sync.WaitGroup, ch chan map[string]bigquery.Value) {
-			importBulk(params.ElasticSearchUrl, params.IndexName, params.ImportMode, params.Normalize, params.NormalizedPropertyName, params.NormalizeEndpoint, Batch, start, ch)
+			importBulk(esClient, params.ElasticSearchUrl, params.IndexName, params.ImportMode, params.Normalize, params.NormalizedPropertyName, params.NormalizeEndpoint, opts, start, ch)
 			wg.Done()
 		}(&wg, ch)
 	}
 	wg.Wait()
+
+	restoreSettings()
+
+	indexed := atomic.LoadInt64(&totalItemsIndexed)
+	elapsed := time.Since(start)
+	log.Printf(
+		"→ ES →→ TOTAL: indexed [%s] documents in %s (%s docs/sec overall)",
+		humanize.Comma(indexed),
+		elapsed.Truncate(time.Millisecond),
+		humanize.Comma(int64(float64(indexed)/elapsed.Seconds())),
+	)
+}
+
+// relaxIndexSettings disables the refresh and the replicas of a fresh (empty) index while it is
+// bulk loaded and returns a function that restores the original values and refreshes the index.
+// It never fails the load: if anything goes wrong the settings are simply left untouched.
+func relaxIndexSettings(client *elasticsearch.Client, indexName string, opts loadOptions) func() {
+	noop := func() {}
+	if !opts.tuneIndex {
+		log.Println("→ ES →→ Index tuning during the load is disabled")
+		return noop
+	}
+	count, err := common.ElasticSearchCountDocs(client, indexName)
+	if err != nil || count > 0 {
+		// Only tune new indices: an index that already holds data may be serving queries.
+		log.Printf("→ ES →→ Index tuning skipped (docs=%d, err=%v)", count, err)
+		return noop
+	}
+	original, err := common.ElasticSearchGetLoadSettings(client, indexName)
+	if err != nil {
+		log.Printf("→ ES →→ Index tuning skipped, cannot read the settings: %v", err)
+		return noop
+	}
+	off, zero := "-1", "0"
+	if err := common.ElasticSearchPutLoadSettings(client, indexName, &off, &zero); err != nil {
+		log.Printf("→ ES →→ Index tuning skipped, cannot relax the settings: %v", err)
+		return noop
+	}
+	log.Println("→ ES →→ Index settings relaxed for the load: refresh_interval=-1, number_of_replicas=0")
+	return func() {
+		if err := common.ElasticSearchPutLoadSettings(client, indexName, original.RefreshInterval, original.NumReplicas); err != nil {
+			log.Fatalf("→ ES →→ Cannot restore the index settings (refresh_interval/number_of_replicas): %v", err)
+		}
+		if err := common.ElasticSearchRefresh(client, indexName); err != nil {
+			log.Fatalf("→ ES →→ Cannot refresh the index: %v", err)
+		}
+		log.Println("→ ES →→ Index settings restored and index refreshed")
+	}
 }
 
 func validateFlags(params types.BQ2ESImportConfig) {
@@ -91,20 +149,33 @@ func validateFlags(params types.BQ2ESImportConfig) {
 }
 
 // BigQuery Functions
-func getResultsFromBigQuery(ctx context.Context, projectId string, query string, labels map[string]string, ch chan map[string]bigquery.Value) {
-	iterator := common.BigQueryMakeQuery(ctx, projectId, query, false, labels)
-	go common.BigQueryParseResultsToJson(iterator, ch)
+func getResultsFromBigQuery(
+	ctx context.Context,
+	projectId string,
+	query string,
+	labels map[string]string,
+	opts loadOptions,
+	ch chan map[string]bigquery.Value,
+) {
+	if opts.readWorkers <= 1 {
+		iterator := common.BigQueryMakeQuery(ctx, projectId, query, false, labels)
+		go common.BigQueryParseResultsToJsonCached(iterator, ch)
+		return
+	}
+	job := common.BigQueryRunQuery(ctx, projectId, query, labels)
+	common.BigQueryParseResultsToJsonParallel(ctx, job, opts.readWorkers, opts.readChunk, ch)
 }
 
 // Elastic Search Functions
 func importBulk(
+	client *elasticsearch.Client,
 	elasticsearchUrl string,
 	indexName string,
 	importMode string,
 	normalize string,
 	normalizePropertyName string,
 	normalizeEndpoint string,
-	Batch int,
+	opts loadOptions,
 	start time.Time,
 	ch chan map[string]bigquery.Value,
 ) {
@@ -116,7 +187,14 @@ func importBulk(
 		numIndexed int
 	)
 
-	numItems = 0
+	flush := func() {
+		errors, indexed := executeBulk(client, elasticsearchUrl, indexName, &buf, numItems)
+		numErrors += errors
+		numIndexed += indexed
+		numItems = 0
+		buf = bytes.Buffer{}
+	}
+
 	for doc := range ch {
 
 		if strings.TrimRight(normalize, "\n") != "" {
@@ -134,30 +212,13 @@ func importBulk(
 		}
 		preparePayload(&buf, doc)
 		numItems++
-		if numItems == Batch {
-			currentBatch++
-			totalItemsImported += numItems
-			errors, items, indexed := executeBulk(elasticsearchUrl, indexName, &buf)
-			numErrors += errors
-			numItems += items
-			numIndexed += indexed
-			numItems = 0
-			buf = bytes.Buffer{}
-			// log.Println("Cleaning memory")
-			runtime.GC()
+		if numItems >= opts.bulkMaxDocs || buf.Len() >= opts.bulkMaxBytes {
+			flush()
 		}
 	}
 
 	if numItems > 0 {
-		currentBatch++
-		totalItemsImported += numItems
-		errors, items, indexed := executeBulk(elasticsearchUrl, indexName, &buf)
-		numErrors += errors
-		numItems += items
-		numIndexed += indexed
-		buf = bytes.Buffer{}
-		// log.Println("Cleaning memory")
-		runtime.GC()
+		flush()
 	}
 
 	createReport(start, numErrors, numIndexed)
@@ -231,25 +292,31 @@ func normalizePropertyValue(
 	}
 }
 
-func executeBulk(elasticsearchUrl string, indexName string, buf *bytes.Buffer) (int, int, int) {
+func executeBulk(
+	client *elasticsearch.Client,
+	elasticsearchUrl string,
+	indexName string,
+	buf *bytes.Buffer,
+	numDocs int,
+) (int, int) {
 	var (
 		raw        map[string]interface{}
 		blk        *types.ElasticSearchBulkResponse
 		numErrors  int
-		numItems   int
 		numIndexed int
 	)
-	log.Printf("Batch [%d]", currentBatch)
+	batch := atomic.AddInt64(&currentBatch, 1)
+	atomic.AddInt64(&totalItemsImported, int64(numDocs))
+	log.Printf("Batch [%d] docs=%d size=%s", batch, numDocs, humanize.Bytes(uint64(buf.Len())))
 
-	res := common.ElasticSearchExecuteBulk(
-		elasticsearchUrl,
-		indexName,
-		buf,
-		currentBatch,
-		onErrorAction,
-	)
+	res, err := common.ElasticSearchExecuteBulkWithClient(client, indexName, buf.Bytes())
+	if err != nil {
+		log.Printf("Error importing Bulk")
+		common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
+		log.Fatalf("Failure indexing Batch %d: %s", batch, err)
+	}
 	if res.IsError() {
-		numErrors += numItems
+		numErrors += numDocs
 		common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
 		log.Printf("Response error: [%s]", res.Body)
 		if err := json.NewDecoder(res.Body).Decode(&raw); err != nil {
@@ -282,7 +349,8 @@ func executeBulk(elasticsearchUrl string, indexName string, buf *bytes.Buffer) (
 		numIndexed++
 	}
 	res.Body.Close()
-	return numErrors, numItems, numIndexed
+	atomic.AddInt64(&totalItemsIndexed, int64(numIndexed))
+	return numErrors, numIndexed
 }
 
 func preparePayload(buf *bytes.Buffer, document map[string]bigquery.Value) {

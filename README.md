@@ -21,6 +21,13 @@ The gfw-tool is a CLI that grouped a set of tools to reuse common processes in a
   * `execute-raw-query`: Execute a SQL statement defined by the user.
 * bq2es
   * `export`: Export data from a query (Big Query) and imports the documents in Elastic Search
+    * The BigQuery results are read in parallel and the documents are sent in bulk requests limited by
+      number of documents and by size. While loading a **new (empty)** index, `refresh_interval` and
+      `number_of_replicas` are relaxed and restored (plus a refresh) at the end.
+    * Tuning (environment variables, optional; the defaults are in `internal/action/bq2es/options.go`):
+      `GFW_BQ2ES_READ_WORKERS` (default 8; `1` = sequential reader), `GFW_BQ2ES_READ_CHUNK_ROWS` (20000),
+      `GFW_BQ2ES_BULK_THREADS` (15), `GFW_BQ2ES_BULK_MAX_DOCS` (10000), `GFW_BQ2ES_BULK_MAX_MB` (10),
+      `GFW_BQ2ES_TUNE_INDEX` (`false` = do not touch the index settings).
 * bq2gcs
   * `export`: Export data from a query (Big Query) and imports the documents in Google Cloud Storage
 * bq2psql

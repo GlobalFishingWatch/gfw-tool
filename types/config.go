@@ -25,6 +25,12 @@ type BQ2ESImportConfig struct {
 	NormalizeEndpoint      string
 	OnError                string
 	Labels                 map[string]string
+	// Optional tuning. 0 means "use the default" (see internal/action/bq2es/options.go).
+	ReadWorkers   int
+	ReadChunkRows int
+	BulkThreads   int
+	BulkMaxDocs   int
+	BulkMaxMB     int
 }
 
 type BQCreateTableConfig struct {
