@@ -29,6 +29,7 @@ var temporalIndexName string
 var currentBatch int64
 var totalItemsImported int64
 var totalItemsIndexed int64
+var totalItemsRetried int64
 
 func ExportBigQueryToElasticSearch(params types.BQ2ESImportConfig) {
 
@@ -84,10 +85,11 @@ func ExportBigQueryToElasticSearch(params types.BQ2ESImportConfig) {
 	indexed := atomic.LoadInt64(&totalItemsIndexed)
 	elapsed := time.Since(start)
 	log.Printf(
-		"→ ES →→ TOTAL: indexed [%s] documents in %s (%s docs/sec overall)",
+		"→ ES →→ TOTAL: indexed [%s] documents in %s (%s docs/sec overall), [%s] document sends retried after a 429",
 		humanize.Comma(indexed),
 		elapsed.Truncate(time.Millisecond),
 		humanize.Comma(int64(float64(indexed)/elapsed.Seconds())),
+		humanize.Comma(atomic.LoadInt64(&totalItemsRetried)),
 	)
 }
 
@@ -183,16 +185,18 @@ func importBulk(
 
 	var (
 		buf        bytes.Buffer
+		offsets    []int
 		numItems   int
 		numErrors  int
 		numIndexed int
 	)
 
 	flush := func() {
-		errors, indexed := executeBulk(client, elasticsearchUrl, indexName, &buf, numItems)
+		errors, indexed := executeBulk(client, elasticsearchUrl, indexName, &buf, offsets, opts)
 		numErrors += errors
 		numIndexed += indexed
 		numItems = 0
+		offsets = nil
 		buf = bytes.Buffer{}
 	}
 
@@ -212,6 +216,7 @@ func importBulk(
 			}
 		}
 		preparePayload(&buf, doc)
+		offsets = append(offsets, buf.Len())
 		numItems++
 		if numItems >= opts.bulkMaxDocs || buf.Len() >= opts.bulkMaxBytes {
 			flush()
@@ -293,75 +298,145 @@ func normalizePropertyValue(
 	}
 }
 
+// executeBulk sends one bulk request. offsets holds, for each document in buf, the offset where
+// its bytes (action line + source line) end. Documents rejected by Elasticsearch with 429 (its
+// indexing pressure limit) are retried with exponential backoff; every other error ends the
+// process, after running the on-error action.
 func executeBulk(
 	client *elasticsearch.Client,
 	elasticsearchUrl string,
 	indexName string,
 	buf *bytes.Buffer,
-	numDocs int,
+	offsets []int,
+	opts loadOptions,
 ) (int, int) {
 	var (
-		raw        map[string]interface{}
-		blk        *types.ElasticSearchBulkResponse
 		numErrors  int
 		numIndexed int
 	)
+	numDocs := len(offsets)
 	batch := atomic.AddInt64(&currentBatch, 1)
 	atomic.AddInt64(&totalItemsImported, int64(numDocs))
 	log.Printf("Batch [%d] docs=%d size=%s", batch, numDocs, humanize.Bytes(uint64(buf.Len())))
 
-	res, err := common.ElasticSearchExecuteBulkWithClient(client, indexName, buf.Bytes())
-	if err != nil {
-		// Log the cause BEFORE running the on-error action: several threads can fail at the
-		// same time and the first one to exit the process must not hide the original error.
-		log.Printf("→ ES →→ Failure indexing Batch %d: %s", batch, err)
-		common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
-		log.Fatalf("Failure indexing Batch %d: %s", batch, err)
-	}
-	defer res.Body.Close()
+	payload := buf.Bytes()
+	ends := offsets
+	for attempt := 0; ; attempt++ {
+		reserved := opts.inflight.acquire(int64(len(payload)))
+		res, err := common.ElasticSearchExecuteBulkWithClient(client, indexName, payload)
+		var body []byte
+		var readErr error
+		if err == nil {
+			body, readErr = io.ReadAll(res.Body)
+			res.Body.Close()
+		}
+		opts.inflight.release(reserved)
 
-	body, readErr := io.ReadAll(res.Body)
-	if readErr != nil {
-		log.Printf("→ ES →→ Batch %d: cannot read the response body (status %d): %s", batch, res.StatusCode, readErr)
-		common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
-		log.Fatalf("Failure to read response body: %s", readErr)
-	}
+		if err != nil {
+			// Log the cause BEFORE running the on-error action: several threads can fail at the
+			// same time and the first one to exit the process must not hide the original error.
+			log.Printf("→ ES →→ Failure indexing Batch %d: %s", batch, err)
+			common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
+			log.Fatalf("Failure indexing Batch %d: %s", batch, err)
+		}
+		if readErr != nil {
+			log.Printf("→ ES →→ Batch %d: cannot read the response body (status %d): %s", batch, res.StatusCode, readErr)
+			common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
+			log.Fatalf("Failure to read response body: %s", readErr)
+		}
 
-	if res.IsError() {
-		numErrors += numDocs
-		log.Printf("→ ES →→ Batch %d: response error, status %d: %s", batch, res.StatusCode, truncate(body, 2000))
-		common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
-		if err := json.Unmarshal(body, &raw); err != nil {
+		if res.IsError() {
+			if res.StatusCode == http.StatusTooManyRequests && attempt < opts.maxRetries {
+				wait := retryDelay(attempt, opts.retryBase, opts.retryMax)
+				log.Printf("→ ES →→ Batch %d: whole request rejected (429), retry %d/%d in %s",
+					batch, attempt+1, opts.maxRetries, wait.Truncate(time.Millisecond))
+				atomic.AddInt64(&totalItemsRetried, int64(len(ends)))
+				time.Sleep(wait)
+				continue
+			}
+			numErrors += len(ends)
+			log.Printf("→ ES →→ Batch %d: response error, status %d: %s", batch, res.StatusCode, truncate(body, 2000))
+			common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
+			var raw map[string]interface{}
+			if err := json.Unmarshal(body, &raw); err != nil {
+				log.Fatalf("Failure to to parse response body: %s", err)
+			}
+			errInfo, _ := raw["error"].(map[string]interface{})
+			log.Fatalf("  Error: [%d] %v: %v", res.StatusCode, errInfo["type"], errInfo["reason"])
+		}
+
+		var blk *types.ElasticSearchBulkResponse
+		if err := json.Unmarshal(body, &blk); err != nil {
+			log.Printf("→ ES →→ Batch %d: cannot parse the bulk response: %s: %s", batch, err, truncate(body, 2000))
+			common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
 			log.Fatalf("Failure to to parse response body: %s", err)
 		}
-		errInfo, _ := raw["error"].(map[string]interface{})
-		log.Fatalf("  Error: [%d] %v: %v", res.StatusCode, errInfo["type"], errInfo["reason"])
-	}
 
-	if err := json.Unmarshal(body, &blk); err != nil {
-		log.Printf("→ ES →→ Batch %d: cannot parse the bulk response: %s: %s", batch, err, truncate(body, 2000))
-		common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
-		log.Fatalf("Failure to to parse response body: %s", err)
-	}
-
-	for _, d := range blk.Items {
-		if d.Index.Status > 201 {
-			numErrors++
-			log.Printf("→ ES →→ Batch %d: document rejected: [%d]: %s: %s: %s: %s",
-				batch,
-				d.Index.Status,
-				d.Index.Error.Type,
-				d.Index.Error.Reason,
-				d.Index.Error.Cause.Type,
-				d.Index.Error.Cause.Reason,
-			)
-			common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
-			log.Fatalf("  Error: [%d]: %s: %s", d.Index.Status, d.Index.Error.Type, d.Index.Error.Reason)
+		var rejected []int
+		for i, d := range blk.Items {
+			if d.Index.Status == http.StatusTooManyRequests {
+				rejected = append(rejected, i)
+				continue
+			}
+			if d.Index.Status > 201 {
+				numErrors++
+				log.Printf("→ ES →→ Batch %d: document rejected: [%d]: %s: %s: %s: %s",
+					batch,
+					d.Index.Status,
+					d.Index.Error.Type,
+					d.Index.Error.Reason,
+					d.Index.Error.Cause.Type,
+					d.Index.Error.Cause.Reason,
+				)
+				common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
+				log.Fatalf("  Error: [%d]: %s: %s", d.Index.Status, d.Index.Error.Type, d.Index.Error.Reason)
+			}
+			numIndexed++
 		}
-		numIndexed++
+		if len(rejected) == 0 {
+			break
+		}
+
+		// Some documents were rejected because of the indexing pressure: send only those again.
+		if len(blk.Items) != len(ends) {
+			log.Printf("→ ES →→ Batch %d: the response has %d items but %d were sent", batch, len(blk.Items), len(ends))
+			common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
+			log.Fatalf("Cannot retry the rejected documents of Batch %d", batch)
+		}
+		if attempt >= opts.maxRetries {
+			numErrors += len(rejected)
+			first := blk.Items[rejected[0]].Index
+			log.Printf("→ ES →→ Batch %d: %d documents still rejected after %d retries: [%d]: %s: %s",
+				batch, len(rejected), opts.maxRetries, first.Status, first.Error.Type, first.Error.Reason)
+			common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
+			log.Fatalf("  Error: [%d]: %s: %s", first.Status, first.Error.Type, first.Error.Reason)
+		}
+		wait := retryDelay(attempt, opts.retryBase, opts.retryMax)
+		log.Printf("→ ES →→ Batch %d: %d/%d documents rejected (429), retry %d/%d in %s",
+			batch, len(rejected), len(ends), attempt+1, opts.maxRetries, wait.Truncate(time.Millisecond))
+		atomic.AddInt64(&totalItemsRetried, int64(len(rejected)))
+		payload, ends = selectDocs(payload, ends, rejected)
+		time.Sleep(wait)
 	}
+
 	atomic.AddInt64(&totalItemsIndexed, int64(numIndexed))
 	return numErrors, numIndexed
+}
+
+// selectDocs builds the payload with only the documents at the given positions and the matching
+// end offsets.
+func selectDocs(payload []byte, ends []int, selected []int) ([]byte, []int) {
+	out := make([]byte, 0, len(payload)/2)
+	newEnds := make([]int, 0, len(selected))
+	for _, i := range selected {
+		start := 0
+		if i > 0 {
+			start = ends[i-1]
+		}
+		out = append(out, payload[start:ends[i]]...)
+		newEnds = append(newEnds, len(out))
+	}
+	return out, newEnds
 }
 
 func preparePayload(buf *bytes.Buffer, document map[string]bigquery.Value) {

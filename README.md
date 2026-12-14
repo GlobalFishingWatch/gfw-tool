@@ -26,8 +26,14 @@ The gfw-tool is a CLI that grouped a set of tools to reuse common processes in a
       `number_of_replicas` are relaxed and restored (plus a refresh) at the end.
     * Tuning (environment variables, optional; the defaults are in `internal/action/bq2es/options.go`):
       `GFW_BQ2ES_READ_WORKERS` (default 8; `1` = sequential reader), `GFW_BQ2ES_READ_CHUNK_ROWS` (20000),
-      `GFW_BQ2ES_BULK_THREADS` (15), `GFW_BQ2ES_BULK_MAX_DOCS` (10000), `GFW_BQ2ES_BULK_MAX_MB` (10),
+      `GFW_BQ2ES_BULK_THREADS` (15), `GFW_BQ2ES_BULK_MAX_DOCS` (10000), `GFW_BQ2ES_BULK_MAX_MB` (5),
+      `GFW_BQ2ES_MAX_INFLIGHT_MB` (60), `GFW_BQ2ES_BULK_MAX_RETRIES` (10),
       `GFW_BQ2ES_TUNE_INDEX` (`false` = do not touch the index settings).
+    * Back-pressure: Elasticsearch rejects the bulk operations with 429 (`es_rejected_execution_exception`) when
+      the bytes in flight exceed its indexing pressure limit (10% of the heap, ~102 MiB). The threads share a limit
+      of bytes in flight (`GFW_BQ2ES_MAX_INFLIGHT_MB`, keep it well below that limit, ES counts ~1.1x the bytes)
+      and the documents rejected with 429 are sent again with exponential backoff (only those, up to
+      `GFW_BQ2ES_BULK_MAX_RETRIES` times). Any other error stops the load and runs the `on-error` action.
 * bq2gcs
   * `export`: Export data from a query (Big Query) and imports the documents in Google Cloud Storage
 * bq2psql

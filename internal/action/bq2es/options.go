@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/GlobalFishingWatch/gfw-tool/types"
 )
@@ -16,7 +17,14 @@ const (
 	defaultReadChunk   = 20000
 	defaultBulkThreads = 15
 	defaultBulkMaxDocs = 10000
-	defaultBulkMaxMB   = 10
+	defaultBulkMaxMB   = 5
+	// Bytes in flight (all the threads together). Elasticsearch rejects the bulk operations (429)
+	// beyond its indexing pressure limit, 10% of the heap (~102 MiB in the production clusters),
+	// and counts ~1.1x the bytes of each request. Keep well below that limit.
+	defaultMaxInflightMB = 60
+	defaultBulkRetries   = 10
+	defaultRetryBase     = 500 * time.Millisecond
+	defaultRetryMax      = 30 * time.Second
 )
 
 const (
@@ -25,7 +33,9 @@ const (
 	envBulkThreads = "GFW_BQ2ES_BULK_THREADS"
 	envBulkMaxDocs = "GFW_BQ2ES_BULK_MAX_DOCS"
 	envBulkMaxMB   = "GFW_BQ2ES_BULK_MAX_MB"
-	envTuneIndex   = "GFW_BQ2ES_TUNE_INDEX" // false = do not touch the index settings
+	envMaxInflight = "GFW_BQ2ES_MAX_INFLIGHT_MB"  // bytes in flight, all the threads together
+	envBulkRetries = "GFW_BQ2ES_BULK_MAX_RETRIES" // retries of the documents rejected with 429
+	envTuneIndex   = "GFW_BQ2ES_TUNE_INDEX"       // false = do not touch the index settings
 )
 
 type loadOptions struct {
@@ -34,6 +44,10 @@ type loadOptions struct {
 	bulkThreads  int
 	bulkMaxDocs  int
 	bulkMaxBytes int
+	inflight     *byteLimiter // nil = no limit
+	maxRetries   int
+	retryBase    time.Duration
+	retryMax     time.Duration
 	tuneIndex    bool
 }
 
@@ -58,6 +72,10 @@ func newLoadOptions(params types.BQ2ESImportConfig) loadOptions {
 		bulkThreads:  positiveInt(params.BulkThreads, envBulkThreads, defaultBulkThreads),
 		bulkMaxDocs:  positiveInt(params.BulkMaxDocs, envBulkMaxDocs, defaultBulkMaxDocs),
 		bulkMaxBytes: positiveInt(params.BulkMaxMB, envBulkMaxMB, defaultBulkMaxMB) * 1024 * 1024,
+		inflight:     newByteLimiter(int64(positiveInt(0, envMaxInflight, defaultMaxInflightMB)) * 1024 * 1024),
+		maxRetries:   positiveInt(0, envBulkRetries, defaultBulkRetries),
+		retryBase:    defaultRetryBase,
+		retryMax:     defaultRetryMax,
 		tuneIndex:    true,
 	}
 	if v := strings.TrimSpace(os.Getenv(envTuneIndex)); v != "" {
