@@ -207,7 +207,8 @@ func TestLoadOptions(t *testing.T) {
 	t.Setenv(envTuneIndex, "")
 	o := newLoadOptions(types.BQ2ESImportConfig{})
 	if o.readWorkers != defaultReadWorkers || o.bulkThreads != defaultBulkThreads ||
-		o.bulkMaxBytes != defaultBulkMaxMB*1024*1024 || !o.tuneIndex {
+		o.bulkMaxBytes != defaultBulkMaxMB*1024*1024 || !o.tuneIndex ||
+		o.inflight == nil || o.inflight.max != defaultMaxInflightMB*1024*1024 || o.maxRetries != defaultBulkRetries {
 		t.Fatalf("unexpected defaults: %+v", o)
 	}
 	o = newLoadOptions(types.BQ2ESImportConfig{ReadWorkers: 3, BulkMaxDocs: 7})

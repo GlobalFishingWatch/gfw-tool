@@ -50,7 +50,7 @@ func TestBulkFailureChild(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			executeBulk(client, srv.URL, "idx", bytes.NewBufferString("{}\n{}\n"), 1)
+			executeBulk(client, srv.URL, "idx", bytes.NewBufferString("{}\n{}\n"), []int{6}, loadOptions{})
 		}()
 	}
 	wg.Wait()
