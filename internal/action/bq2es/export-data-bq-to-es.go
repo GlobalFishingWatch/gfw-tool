@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/dustin/go-humanize"
+	"io"
 	"log"
 	"net/http"
 	"reflect"
@@ -311,25 +312,34 @@ func executeBulk(
 
 	res, err := common.ElasticSearchExecuteBulkWithClient(client, indexName, buf.Bytes())
 	if err != nil {
-		log.Printf("Error importing Bulk")
+		// Log the cause BEFORE running the on-error action: several threads can fail at the
+		// same time and the first one to exit the process must not hide the original error.
+		log.Printf("→ ES →→ Failure indexing Batch %d: %s", batch, err)
 		common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
 		log.Fatalf("Failure indexing Batch %d: %s", batch, err)
 	}
-	if res.IsError() {
-		numErrors += numDocs
+	defer res.Body.Close()
+
+	body, readErr := io.ReadAll(res.Body)
+	if readErr != nil {
+		log.Printf("→ ES →→ Batch %d: cannot read the response body (status %d): %s", batch, res.StatusCode, readErr)
 		common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
-		log.Printf("Response error: [%s]", res.Body)
-		if err := json.NewDecoder(res.Body).Decode(&raw); err != nil {
-			log.Fatalf("Failure to to parse response body: %s", err)
-		}
-		log.Fatalf("  Error: [%d] %s: %s",
-			res.StatusCode,
-			raw["error"].(map[string]interface{})["type"],
-			raw["error"].(map[string]interface{})["reason"],
-		)
+		log.Fatalf("Failure to read response body: %s", readErr)
 	}
 
-	if err := json.NewDecoder(res.Body).Decode(&blk); err != nil {
+	if res.IsError() {
+		numErrors += numDocs
+		log.Printf("→ ES →→ Batch %d: response error, status %d: %s", batch, res.StatusCode, truncate(body, 2000))
+		common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
+		if err := json.Unmarshal(body, &raw); err != nil {
+			log.Fatalf("Failure to to parse response body: %s", err)
+		}
+		errInfo, _ := raw["error"].(map[string]interface{})
+		log.Fatalf("  Error: [%d] %v: %v", res.StatusCode, errInfo["type"], errInfo["reason"])
+	}
+
+	if err := json.Unmarshal(body, &blk); err != nil {
+		log.Printf("→ ES →→ Batch %d: cannot parse the bulk response: %s: %s", batch, err, truncate(body, 2000))
 		common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
 		log.Fatalf("Failure to to parse response body: %s", err)
 	}
@@ -337,18 +347,19 @@ func executeBulk(
 	for _, d := range blk.Items {
 		if d.Index.Status > 201 {
 			numErrors++
-			common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
-			log.Fatalf("  Error: [%d]: %s: %s: %s: %s",
+			log.Printf("→ ES →→ Batch %d: document rejected: [%d]: %s: %s: %s: %s",
+				batch,
 				d.Index.Status,
 				d.Index.Error.Type,
 				d.Index.Error.Reason,
 				d.Index.Error.Cause.Type,
 				d.Index.Error.Cause.Reason,
 			)
+			common.ElasticSearchExecuteOnErrorAction(elasticsearchUrl, indexName, onErrorAction, "")
+			log.Fatalf("  Error: [%d]: %s: %s", d.Index.Status, d.Index.Error.Type, d.Index.Error.Reason)
 		}
 		numIndexed++
 	}
-	res.Body.Close()
 	atomic.AddInt64(&totalItemsIndexed, int64(numIndexed))
 	return numErrors, numIndexed
 }
@@ -403,4 +414,12 @@ func createReport(start time.Time, numErrors int, numIndexed int) {
 		duration.Truncate(time.Millisecond),
 		humanize.Comma(int64(1000.0/float64(duration/time.Millisecond)*float64(numIndexed))),
 	)
+}
+
+// truncate returns at most max bytes of b as a string, to keep error logs readable.
+func truncate(b []byte, max int) string {
+	if len(b) <= max {
+		return string(b)
+	}
+	return string(b[:max]) + "...(truncated)"
 }

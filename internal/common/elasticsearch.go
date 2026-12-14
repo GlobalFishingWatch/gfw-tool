@@ -197,6 +197,9 @@ func ElasticSearchReindex(elasticsearchUrl string, sourceIndexName string, desti
 	ElasticSearchDeleteIndex(elasticsearchUrl, sourceIndexName, false)
 }
 
+// ElasticSearchExecuteOnErrorAction cleans up after a failed load. Deleting an index that is
+// already gone (404) is tolerated: several bulk threads can fail at the same time and run this
+// concurrently, and the cleanup must not exit the process before the original error is reported.
 func ElasticSearchExecuteOnErrorAction(
 	elasticsearchUrl string,
 	indexName string,
@@ -204,15 +207,15 @@ func ElasticSearchExecuteOnErrorAction(
 	temporalIndexName string,
 ) {
 	if action == "delete" {
-		ElasticSearchDeleteIndex(elasticsearchUrl, indexName, false)
+		ElasticSearchDeleteIndex(elasticsearchUrl, indexName, true)
 	}
 	if action == "reindex" {
 		if temporalIndexName == "" {
 			log.Fatalf("Temporal index name is required")
 		}
-		ElasticSearchDeleteIndex(elasticsearchUrl, indexName, false)
+		ElasticSearchDeleteIndex(elasticsearchUrl, indexName, true)
 		ElasticSearchReindex(elasticsearchUrl, temporalIndexName, indexName)
-		ElasticSearchDeleteIndex(elasticsearchUrl, temporalIndexName, false)
+		ElasticSearchDeleteIndex(elasticsearchUrl, temporalIndexName, true)
 	}
 }
 
